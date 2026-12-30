@@ -128,10 +128,10 @@ SEEN_IDS_FILE = Path(os.environ.get("SEEN_IDS_FILE", "seen_ids.json"))
 CHANNELS_CACHE_FILE = Path(os.environ.get("CHANNELS_CACHE_FILE", "channels_cache.json"))
 CHANNELS_CACHE_TTL_DAYS = 3
 
-ARENA_BASE  = "https://api.are.na/v2"
+ARENA_BASE  = "https://api.are.na/v3"   # v2 объявлен устаревшим, серверам GitHub отвечает 403
 TG_BASE     = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}"
 PER_PAGE    = 100   # максимум для Are.na API
-RATE_SLEEP  = 0.3   # секунды между запросами (rate limit)
+RATE_SLEEP  = 0.2   # секунды между запросами: v3 разрешает 300 запросов в минуту
 
 # DRY_RUN=1: всё ищет, но ничего не отправляет в Telegram и не пишет seen-файлы.
 DRY_RUN = os.environ.get("DRY_RUN", "").strip() not in ("", "0", "false")
@@ -143,6 +143,28 @@ ARENA_STATS = {"requests": 0, "refused": 0}
 
 def arena_headers() -> dict:
     return {"Authorization": f"Bearer {ARENA_TOKEN}"}
+
+
+def _rate_limit_wait(r: httpx.Response, attempt: int) -> int:
+    """Сколько ждать после 429: до сброса счётчика, который называет сама Are.na."""
+    try:
+        wait = int(r.headers["x-ratelimit-reset"]) - int(time.time()) + 1
+        if 0 < wait <= 120:
+            return wait
+    except (KeyError, ValueError):
+        pass
+    return 15 * (attempt + 1)
+
+
+def normalize_block(b: dict) -> dict:
+    """Приводит картинку блока из формата v3 к виду, который ждёт остальной код."""
+    img = b.get("image")
+    if img and "src" in img:
+        b["image"] = {
+            "display":  {"url": (img.get("medium") or {}).get("src") or img["src"]},
+            "original": {"url": img["src"]},
+        }
+    return b
 
 
 def arena_get(path: str, params: dict = None, retries: int = 8) -> dict:
@@ -159,7 +181,7 @@ def arena_get(path: str, params: dict = None, retries: int = 8) -> dict:
                 log.error("HTTP error %s for %s (без повторов)", r.status_code, url)
                 return {}
             if r.status_code == 429:
-                wait = 15 * (attempt + 1)
+                wait = _rate_limit_wait(r, attempt)
                 log.warning("Rate limit, жду %ss…", wait)
                 time.sleep(wait)
                 continue
@@ -183,14 +205,6 @@ def arena_get(path: str, params: dict = None, retries: int = 8) -> dict:
     return {}
 
 
-def arena_post(path: str, body: dict) -> dict:
-    url = f"{ARENA_BASE}{path}"
-    r = httpx.post(url, headers=arena_headers(), json=body, timeout=20)
-    r.raise_for_status()
-    time.sleep(RATE_SLEEP)
-    return r.json()
-
-
 _CHANNEL_BLOCKS_MEMO: dict[str, list[dict]] = {}
 
 
@@ -203,18 +217,26 @@ def get_channel_blocks(slug: str) -> list[dict]:
     return blocks
 
 
+def _channel_page(channel: str | int, page: int) -> tuple[Optional[list[dict]], bool]:
+    """Одна страница доски: (блоки без вложенных каналов, есть ли ещё). None — Are.na отказала."""
+    # position_desc — тот же порядок (сначала старые), что отдавал v2.
+    data = arena_get(f"/channels/{channel}/contents",
+                     {"per": PER_PAGE, "page": page, "sort": "position_desc"})
+    if "data" not in data:
+        return None, False
+    blocks = [normalize_block(b) for b in data["data"] if b.get("type") != "Channel"]
+    return blocks, bool((data.get("meta") or {}).get("has_more_pages"))
+
+
 def _fetch_channel_blocks(slug: str) -> list[dict]:
     log.info("Загружаю канал '%s'…", slug)
-    first  = arena_get(f"/channels/{slug}")
-    length = first.get("length", 0)
-    pages  = (length // PER_PAGE) + 1
-
-    blocks = []
-    for page in range(1, pages + 1):
-        data = arena_get(f"/channels/{slug}/contents", {"per": PER_PAGE, "page": page})
-        blocks.extend(data.get("contents", []))
-        log.info("  страница %d/%d — итого блоков: %d", page, pages, len(blocks))
-
+    blocks: list[dict] = []
+    page, more = 1, True
+    while more:
+        batch, more = _channel_page(slug, page)
+        blocks.extend(batch or [])
+        log.info("  страница %d — итого блоков: %d", page, len(blocks))
+        page += 1
     return blocks
 
 
@@ -225,10 +247,9 @@ def get_block_channels(block_id: int, max_pages: int = 3) -> list[dict]:
     """
     channels = []
     for page in range(1, max_pages + 1):
-        data = arena_get(f"/blocks/{block_id}/channels", {"per": PER_PAGE, "page": page})
-        batch = data.get("channels", [])
-        channels.extend(batch)
-        if len(batch) < PER_PAGE:
+        data = arena_get(f"/blocks/{block_id}/connections", {"per": PER_PAGE, "page": page})
+        channels.extend(data.get("data", []))
+        if not (data.get("meta") or {}).get("has_more_pages"):
             break
     return channels
 
@@ -280,6 +301,8 @@ def get_channel_block_ids_cached(channel_id: int, cache: dict) -> set[int]:
     # Cache MISS
     log.info("Cache MISS: channel_id=%d, фетчу из API", channel_id)
     ids = get_channel_block_ids(channel_id)
+    if ids is None:
+        return set()  # отказ Are.na не запоминаем: иначе доска 3 дня считалась бы пустой
     cache.setdefault("channels", {})[key] = {
         "block_ids": sorted(ids),
         "fetched_at": datetime.utcnow().isoformat() + "Z",
@@ -288,54 +311,17 @@ def get_channel_block_ids_cached(channel_id: int, cache: dict) -> set[int]:
     return ids
 
 
-def get_channel_block_ids(channel_id: int) -> set[int]:
-    """Быстро берём только id блоков из канала (первые 3 страницы)."""
-    ids = set()
+def get_channel_block_ids(channel_id: int) -> Optional[set[int]]:
+    """Быстро берём только id блоков из канала (первые 3 страницы). None — Are.na отказала."""
+    ids: set[int] = set()
     for page in range(1, 4):
-        data = arena_get(f"/channels/{channel_id}/contents", {"per": PER_PAGE, "page": page})
-        for b in data.get("contents", []):
-            ids.add(b["id"])
-        if len(data.get("contents", [])) < PER_PAGE:
+        blocks, more = _channel_page(channel_id, page)
+        if blocks is None:
+            return ids or None
+        ids.update(b["id"] for b in blocks)
+        if not more:
             break
     return ids
-
-
-def get_channel_id(slug: str) -> Optional[int]:
-    """Возвращает числовой ID канала по slug."""
-    data = arena_get(f"/channels/{slug}")
-    return data.get("id")
-
-
-def add_block_to_channel(channel_slug: str, block: dict) -> bool:
-    """Сохраняет блок в канал."""
-    try:
-        block_id = block.get("id")
-
-        # 1. Прямой URL картинки (image block)
-        img = block.get("image") or {}
-        img_url = (
-            (img.get("original") or {}).get("url") or
-            (img.get("display") or {}).get("url")
-        )
-        if img_url:
-            payload = {"content": img_url}
-
-        # 2. Ссылка из source
-        elif (block.get("source") or {}).get("url"):
-            payload = {"content": block["source"]["url"]}
-
-        # 3. Ссылка на Are.na блок как fallback
-        elif block_id:
-            payload = {"content": f"https://www.are.na/block/{block_id}"}
-
-        else:
-            return False
-
-        arena_post(f"/channels/{channel_slug}/blocks", payload)
-        return True
-    except Exception as e:
-        log.warning("Не удалось добавить блок %s: %s", block.get("id"), e)
-        return False
 
 
 # ── поиск новых референсов ────────────────────────────────────────────────────
@@ -465,7 +451,8 @@ def discover_new_blocks(
     for bid in selected:
         try:
             data = arena_get(f"/blocks/{bid}")
-            result.append(data)
+            if data.get("id"):
+                result.append(normalize_block(data))
         except Exception as e:
             log.warning("Не удалось получить блок %s: %s", bid, e)
 
@@ -825,6 +812,9 @@ def run():
              "запросов к Are.na %d, отказов %d ═══",
              report["delivered"], report["unreachable"], report["nothing_new"], report["board_failed"],
              ARENA_STATS["requests"], ARENA_STATS["refused"])
+    if report["board_failed"] and not report["delivered"]:
+        # Никому ничего не ушло из-за Are.na: запуск должен быть красным, а не «success».
+        raise SystemExit("Are.na не отдала ни одной доски")
 
 
 if __name__ == "__main__":
