@@ -193,9 +193,10 @@ def arena_get(path: str, params: dict = None, retries: int = 8) -> dict:
             r.raise_for_status()
             time.sleep(RATE_SLEEP)
             return r.json()
-        except httpx.TimeoutException:
+        except httpx.TransportError as e:
+            # Таймаут или обрыв сети на секунду: повторяем, а не бросаем всю подборку.
             wait = 5 * (attempt + 1)
-            log.warning("Timeout, повтор через %ss…", wait)
+            log.warning("Сеть: %s, повтор через %ss…", e or type(e).__name__, wait)
             time.sleep(wait)
         except httpx.HTTPStatusError as e:
             log.error("HTTP error %s for %s", e.response.status_code, url)
@@ -800,20 +801,23 @@ def run():
     groups = _group_subscribers(SUBSCRIBERS)
     log.info("Групп с разными досками: %d", len(groups))
 
-    report = {"delivered": 0, "unreachable": 0, "nothing_new": 0, "board_failed": 0}
+    report = {"delivered": 0, "unreachable": 0, "nothing_new": 0, "board_failed": 0, "errors": 0}
     for slugs, subs in groups:
         other_slugs = sorted({s for g_slugs, _ in all_groups if g_slugs != slugs for s in g_slugs} - set(slugs))
         try:
             run_for_group(slugs, subs, other_slugs, report)
         except Exception as e:
             log.error("Ошибка для группы %s: %s", ", ".join(slugs), e)
+            report["errors"] += 1
 
     log.info("═══ Готово: доставлено %d, недоступны %d, без новых %d, доска не загрузилась %d · "
              "запросов к Are.na %d, отказов %d ═══",
              report["delivered"], report["unreachable"], report["nothing_new"], report["board_failed"],
              ARENA_STATS["requests"], ARENA_STATS["refused"])
+    # Сломанный запуск должен быть красным, а не «success».
+    if report["errors"]:
+        raise SystemExit(f"Подборка сорвалась у групп: {report['errors']}")
     if report["board_failed"] and not report["delivered"]:
-        # Никому ничего не ушло из-за Are.na: запуск должен быть красным, а не «success».
         raise SystemExit("Are.na не отдала ни одной доски")
 
 
